@@ -13,6 +13,16 @@ The separate **link bot** reads the subscription from the shared MongoDB.
   `https://YOUR_DOMAIN/razorpay/webhook`, same secret as `RAZORPAY_WEBHOOK_SECRET`,
   event **qr_code.credited**. Without a public URL the 30-second polling (`POLL_QR=true`) still detects payments.
 
+## Payment Link mode (brand name on Razorpay's page)
+Set `RAZORPAY_FLOW=link` and `BRAND_NAME=Your Brand` in `.env`. Instead of a QR picture the user gets a
+message with a **Pay** button that opens a Razorpay Payment Link (`options.checkout.name` = `BRAND_NAME`).
+Countdown, Check Payment Status, Pay Manually, Cancel, auto-detection and the "Plan Update" message work as before.
+- Webhook (optional): also enable event **payment_link.paid** (polling every `POLL_INTERVAL_SECONDS` works without it).
+- Razorpay requires a link to live >= 15 min; the bot still expires the order after `ORDER_VALIDITY_MINUTES`
+  and cancels the link on Razorpay at that moment, so it can't be paid late.
+- `BRAND_NAME` only changes Razorpay's page. The name inside the user's UPI app comes from your UPI/merchant
+  registration, so test with a Rs 1 plan first. `RAZORPAY_FLOW=qr` restores the old behaviour.
+
 ## Setup
 1. `python -m venv venv && source venv/bin/activate && pip install -r requirements.txt`
 2. `cp .env.example .env` and fill it in (same `MONGO_URI`/`MONGO_DB` as the link bot)

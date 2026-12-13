@@ -21,6 +21,15 @@ PAYMENT_MODE = os.getenv("PAYMENT_MODE", "razorpay").lower()
 if PAYMENT_MODE not in ("razorpay", "upi_sms"):
     raise RuntimeError("PAYMENT_MODE must be 'razorpay' or 'upi_sms'")
 
+# razorpay mode only. "qr"   = send a UPI QR picture (default)
+#                     "link" = send a "Pay" button that opens a Razorpay Payment Link page
+#                              (lets you show your own brand name on Razorpay's page)
+RZP_FLOW = os.getenv("RAZORPAY_FLOW", "qr").strip().lower()
+if RZP_FLOW not in ("qr", "link"):
+    raise RuntimeError("RAZORPAY_FLOW must be 'qr' or 'link'")
+# Business name shown on the Payment Link checkout page (options.checkout.name). Empty = Razorpay default.
+BRAND_NAME = os.getenv("BRAND_NAME", "").strip()
+
 # How long a QR stays payable. Shown to the user as a live countdown.
 ORDER_VALIDITY_MINUTES = int(os.getenv("ORDER_VALIDITY_MINUTES", "15"))
 

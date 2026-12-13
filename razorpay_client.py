@@ -51,6 +51,38 @@ async def create_qr(plan: Plan, telegram_id: int, order_id: str, validity_min: i
     return await _request("POST", "/payments/qr_codes", json=payload)
 
 
+async def create_payment_link(plan: Plan, telegram_id: int, order_id: str, validity_min: int,
+                              brand_name: str = "", user_name: str = "") -> dict:
+    """Single-use, fixed-amount Payment Link. Returns the entity (`id` like plink_xxx, `short_url`).
+    `options.checkout.name` sets the business name shown on Razorpay's payment page."""
+    payload = {
+        "amount": plan.price_inr * 100,   # paise
+        "currency": "INR",
+        "accept_partial": False,
+        "reference_id": order_id,         # must be unique per link
+        "description": f"{plan.name} subscription",
+        # Razorpay requires expire_by to be >= 15 min away; the bot itself expires/cancels the order earlier
+        "expire_by": int(time.time()) + max(validity_min, 16) * 60,
+        "reminder_enable": False,
+        "notes": {"telegram_id": str(telegram_id), "plan": plan.key, "order_id": order_id},
+    }
+    if brand_name:
+        payload["options"] = {"checkout": {"name": brand_name}}
+    return await _request("POST", "/payment_links", json=payload)
+
+
+async def fetch_payment_link(link_id: str) -> dict:
+    return await _request("GET", f"/payment_links/{link_id}")
+
+
+async def cancel_payment_link(link_id: str) -> None:
+    """Best effort: stop an unpaid link from being paid after cancel/expiry."""
+    try:
+        await _request("POST", f"/payment_links/{link_id}/cancel")
+    except RazorpayError:
+        pass
+
+
 async def fetch_qr_payments(qr_id: str) -> list[dict]:
     data = await _request("GET", f"/payments/qr_codes/{qr_id}/payments")
     return data.get("items", [])

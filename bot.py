@@ -15,7 +15,7 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, Con
 import db
 from config import (ADMIN_IDS, BOT_TOKEN, ORDER_VALIDITY_MINUTES, PAYEE_NAME, PAYMENT_MODE,
                     LINK_BOT_USERNAME, Plan, PLANS, POLL_INTERVAL_SECONDS,
-                    POLL_QR, SUPPORT_USERNAME, UPI_ID)
+                    POLL_QR, BRAND_NAME, RZP_FLOW, SUPPORT_USERNAME, UPI_ID)
 from qrcrop import crop_qr
 from service import IST, complete_order, handle_razorpay_credit, remove_qr_message
 from style import bar, button, esc, panel, row, sc, status_panel
@@ -121,6 +121,7 @@ def order_caption(order: dict, plan, remaining: float) -> str:
     minutes = round(total / 60)
     uid, name = order["telegram_id"], order.get("user_name") or "User"
     amount_label = "Pay exactly" if order["mode"] == "upi_sms" else "Amount"
+    is_link = order.get("kind") == "link"
     lines = [
         f"<b>User:</b> <a href=\"tg://user?id={uid}\">{esc(name)}</a> (<code>{uid}</code>)",
         f"<b>{amount_label}:</b> ₹{fmt_amount(order['amount_paise'])}",
@@ -135,7 +136,8 @@ def order_caption(order: dict, plan, remaining: float) -> str:
         "📌 <i>If you already have a plan, buying again will extend it automatically</i>",
         "",
         f"⚠️ <i>Please pay within {minutes} minutes.</i>",
-        "⌛ <i>After that, the QR code will expire and won't work.</i>",
+        ("⌛ <i>After that, the payment link will expire and won't work.</i>" if is_link
+         else "⌛ <i>After that, the QR code will expire and won't work.</i>"),
         "",
         "✅ Plan activates automatically after payment.",
         "If not, tap \"Check Payment Status\". Still stuck? Contact /paysupport",
@@ -146,6 +148,8 @@ def order_caption(order: dict, plan, remaining: float) -> str:
 
 def order_keyboard(order: dict) -> InlineKeyboardMarkup:
     rows = []
+    if order.get("kind") == "link" and order.get("pay_url"):
+        rows.append([button(f"💳 Pay ₹{fmt_amount(order['amount_paise'])}", style="success", url=order["pay_url"])])
     if order["mode"] == "upi_sms":
         amount = fmt_amount(order["amount_paise"])
         rows.append([button(f"📋 Copy amount ₹{amount}", style="success", copy_text=CopyTextButton(text=amount))])
@@ -156,10 +160,22 @@ def order_keyboard(order: dict) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
+async def _close_remote(order: dict) -> None:
+    """Stop an unpaid QR / Payment Link on Razorpay's side (best effort)."""
+    if order.get("rzp_link_id"):
+        await rzp.cancel_payment_link(order["rzp_link_id"])
+    elif order.get("rzp_qr_id"):
+        await rzp.close_qr(order["rzp_qr_id"])
+
+
 async def _edit_caption(bot, order: dict, caption: str, keyboard=None) -> None:
     try:
-        await bot.edit_message_caption(chat_id=order["chat_id"], message_id=order["message_id"],
-                                       caption=caption, parse_mode="HTML", reply_markup=keyboard)
+        if order.get("kind") == "link":   # payment-link message is plain text, not a photo
+            await bot.edit_message_text(chat_id=order["chat_id"], message_id=order["message_id"],
+                                        text=caption, parse_mode="HTML", reply_markup=keyboard)
+        else:
+            await bot.edit_message_caption(chat_id=order["chat_id"], message_id=order["message_id"],
+                                           caption=caption, parse_mode="HTML", reply_markup=keyboard)
     except TelegramError as exc:   # 'message is not modified', message deleted by user, ...
         log.debug("caption edit skipped: %s", exc)
 
@@ -181,7 +197,7 @@ async def on_buy(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         # 1) the plan buttons disappear at once (the edit drops the keyboard): nothing left to tap twice
         try:
             await query.edit_message_text(
-                f"⏳ <b>Generating QR…</b>\n\n<b>Plan Name:</b> {esc(plan.name)}\n"
+                f"⏳ <b>{'Creating payment link' if (PAYMENT_MODE == 'razorpay' and RZP_FLOW == 'link') else 'Generating QR'}…</b>\n\n<b>Plan Name:</b> {esc(plan.name)}\n"
                 f"<b>Amount:</b> ₹{plan.price_inr}\n\n<i>Please wait a moment.</i>", parse_mode="HTML")
         except TelegramError:
             pass
@@ -196,14 +212,20 @@ async def _make_and_show_qr(query, ctx, plan) -> None:
 
     # one live order per user: close the previous QR so it can't be paid anymore
     for old in await db.supersede_pending(uid):
-        if old.get("rzp_qr_id"):
-            await rzp.close_qr(old["rzp_qr_id"])
+        await _close_remote(old)
         if old.get("message_id") != message_id:
             await remove_qr_message(ctx.bot, old)        # old QR disappears
 
     photo, order = None, None
     try:
-        if PAYMENT_MODE == "razorpay":
+        if PAYMENT_MODE == "razorpay" and RZP_FLOW == "link":
+            order_id = secrets.token_hex(4)
+            link = await rzp.create_payment_link(plan, uid, order_id, ORDER_VALIDITY_MINUTES,
+                                                 brand_name=BRAND_NAME, user_name=query.from_user.full_name)
+            order = await db.create_order(uid, plan, ORDER_VALIDITY_MINUTES, "razorpay",
+                                          order_id=order_id, rzp_link_id=link["id"],
+                                          pay_url=link["short_url"], user_name=query.from_user.full_name)
+        elif PAYMENT_MODE == "razorpay":
             order_id = secrets.token_hex(4)
             qr = await rzp.create_qr(plan, uid, order_id, ORDER_VALIDITY_MINUTES)
             order = await db.create_order(uid, plan, ORDER_VALIDITY_MINUTES, "razorpay",
@@ -235,6 +257,29 @@ async def _make_and_show_qr(query, ctx, plan) -> None:
 
     remaining = (order["expires_at"] - datetime.now(timezone.utc)).total_seconds()
     caption, keyboard = order_caption(order, plan, remaining), order_keyboard(order)
+    if order.get("kind") == "link":
+        # the SAME message turns into the payment-link card (text with a Pay button)
+        try:
+            await query.edit_message_text(caption, parse_mode="HTML", reply_markup=keyboard)
+        except TelegramError:
+            log.warning("could not edit into the payment-link card, sending a new one")
+            try:
+                await query.message.delete()
+            except TelegramError:
+                pass
+            try:
+                msg = await ctx.bot.send_message(chat_id=chat_id, text=caption, parse_mode="HTML",
+                                                 reply_markup=keyboard)
+                message_id = msg.message_id
+            except TelegramError:
+                log.exception("could not send payment link")
+                await _close_remote(order)
+                await ctx.bot.send_message(chat_id=chat_id, parse_mode="HTML",
+                                           text=plans_text("⚠️ <b>Couldn't send the payment link.</b> Please try again.\n\n"),
+                                           reply_markup=plans_keyboard())
+                return
+        await db.set_order_message(order["order_id"], chat_id, message_id)
+        return
     try:
         # the SAME message turns into the QR (text -> photo)
         await query.edit_message_media(media=InputMediaPhoto(media=photo, caption=caption, parse_mode="HTML"),
@@ -265,9 +310,8 @@ async def on_cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         await query.answer("Nothing to cancel.", show_alert=True)
         return
     await query.answer("Cancelled")
-    if order.get("rzp_qr_id"):
-        await rzp.close_qr(order["rzp_qr_id"])
-    await remove_qr_message(ctx.bot, order)   # QR disappears
+    await _close_remote(order)
+    await remove_qr_message(ctx.bot, order)   # QR / link card disappears
     await ctx.bot.send_message(chat_id=order["telegram_id"], parse_mode="HTML",
                                text="✖ <b>Order cancelled.</b>\nUse /start to begin again.")
 
@@ -292,8 +336,34 @@ async def on_manual(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 # ====================== payment detection ======================
+async def _poll_payment_link(bot, order: dict) -> bool:
+    link_id = order["rzp_link_id"]
+    try:
+        link = await rzp.fetch_payment_link(link_id)
+    except rzp.RazorpayError as exc:
+        log.warning("poll %s: Razorpay request failed: %s", link_id, exc)
+        return False
+    except Exception:
+        log.exception("poll %s: unexpected error while asking Razorpay", link_id)
+        return False
+    if link.get("status") != "paid":
+        return False
+    pay = next((p for p in link.get("payments") or [] if p.get("status") == "captured"), None)
+    if pay is None:
+        log.info("poll %s: link is paid but no captured payment listed yet", link_id)
+        return False
+    payment_id = pay.get("payment_id") or pay.get("id")
+    amount = pay.get("amount") or link.get("amount_paid") or link.get("amount")
+    log.info("poll %s: payment %s captured (%s paise)", link_id, payment_id, amount)
+    result = await handle_razorpay_credit(bot, link_id=link_id, payment_id=payment_id, amount_paise=amount)
+    log.info("poll %s: result=%s", link_id, result)
+    return result in ("activated", "duplicate")
+
+
 async def _poll_razorpay(bot, order: dict) -> bool:
     """Ask Razorpay if this QR was paid. True if the order is now paid (by us or the webhook)."""
+    if order.get("rzp_link_id"):
+        return await _poll_payment_link(bot, order)
     qr_id = order["rzp_qr_id"]
     try:
         items = await rzp.fetch_qr_payments(qr_id)
@@ -634,13 +704,12 @@ async def _tick_one(bot, order: dict, now: datetime) -> None:
         if order["mode"] == "razorpay" and await _poll_razorpay(bot, order):
             return  # paid at the last second
         if await db.expire_order(order["order_id"]):
-            if order.get("rzp_qr_id"):
-                await rzp.close_qr(order["rzp_qr_id"])
+            await _close_remote(order)
             hint = ("Use /start to try again." if order["mode"] == "razorpay"
                     else "Already paid? Send your 12-digit UTR number here.")
             await remove_qr_message(bot, order)   # expired QR disappears
             await bot.send_message(chat_id=order["telegram_id"], parse_mode="HTML",
-                                   text=f"⌛ <b>Your QR expired.</b>\n{hint}")
+                                   text=f"⌛ <b>Your {'payment link' if order.get('kind') == 'link' else 'QR'} expired.</b>\n{hint}")
         return
 
     last = order.get("last_edit_at") or order["created_at"]

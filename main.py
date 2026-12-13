@@ -70,6 +70,13 @@ if PAYMENT_MODE == "razorpay":
             result = await handle_razorpay_credit(app.state.bot, qr_id=qr["id"],
                                                   payment_id=payment["id"], amount_paise=payment["amount"])
             log.info("QR %s payment %s -> %s", qr["id"], payment["id"], result)
+        if event.get("event") == "payment_link.paid":
+            payload = event["payload"]
+            payment = payload["payment"]["entity"]
+            link = payload["payment_link"]["entity"]
+            result = await handle_razorpay_credit(app.state.bot, link_id=link["id"],
+                                                  payment_id=payment["id"], amount_paise=payment["amount"])
+            log.info("Link %s payment %s -> %s", link["id"], payment["id"], result)
         return {"status": "ok"}  # 200 for verified events so Razorpay doesn't retry
 
 else:

@@ -26,6 +26,8 @@ async def init_indexes() -> None:
                                      partialFilterExpression={"status": "pending", "mode": "upi_sms"})
     await db.upi_orders.create_index("rzp_qr_id", unique=True,
                                      partialFilterExpression={"rzp_qr_id": {"$type": "string"}})
+    await db.upi_orders.create_index("rzp_link_id", unique=True,
+                                     partialFilterExpression={"rzp_link_id": {"$type": "string"}})
     await db.upi_orders.create_index([("telegram_id", 1), ("created_at", -1)])
     await db.upi_credits.create_index("sms_hash", unique=True)
     await db.upi_credits.create_index("utr", unique=True,
@@ -45,6 +47,7 @@ async def supersede_pending(telegram_id: int) -> list[dict]:
 
 async def create_order(telegram_id: int, plan: Plan, validity_min: int, mode: str, *,
                        order_id: str | None = None, rzp_qr_id: str | None = None,
+                       rzp_link_id: str | None = None, pay_url: str | None = None,
                        user_name: str = "") -> dict | None:
     """razorpay mode: exact plan price, one Razorpay QR per order.
     upi_sms mode: unique amount (price + 1..99 paise) so a bank SMS maps to one order."""
@@ -56,7 +59,10 @@ async def create_order(telegram_id: int, plan: Plan, validity_min: int, mode: st
         "chat_id": None, "message_id": None, "last_edit_at": now, "user_name": user_name,
     }
     if mode == "razorpay":
-        order = {**base_doc, "amount_paise": plan.price_inr * 100, "rzp_qr_id": rzp_qr_id}
+        order = {**base_doc, "amount_paise": plan.price_inr * 100, "rzp_qr_id": rzp_qr_id,
+                 "kind": "link" if rzp_link_id else "qr"}
+        if rzp_link_id:
+            order.update({"rzp_link_id": rzp_link_id, "pay_url": pay_url})
         await db.upi_orders.insert_one(order)
         return order
 
@@ -94,6 +100,18 @@ async def claim_order_by_qr(qr_id: str) -> dict | None:
     """Atomic: money arrived for this Razorpay QR. Accepts expired/cancelled orders too (payment is real)."""
     return await db.upi_orders.find_one_and_update(
         {"rzp_qr_id": qr_id, "status": {"$in": ["pending", "expired", "cancelled"]}},
+        {"$set": {"status": "paid", "paid_at": datetime.now(timezone.utc)}},
+        return_document=ReturnDocument.AFTER)
+
+
+async def get_order_by_link(link_id: str) -> dict | None:
+    return await db.upi_orders.find_one({"rzp_link_id": link_id})
+
+
+async def claim_order_by_link(link_id: str) -> dict | None:
+    """Atomic: money arrived for this Payment Link. Accepts expired/cancelled orders too (payment is real)."""
+    return await db.upi_orders.find_one_and_update(
+        {"rzp_link_id": link_id, "status": {"$in": ["pending", "expired", "cancelled"]}},
         {"$set": {"status": "paid", "paid_at": datetime.now(timezone.utc)}},
         return_document=ReturnDocument.AFTER)
 

@@ -23,11 +23,16 @@ async def remove_qr_message(bot: Bot, order: dict) -> None:
     try:
         await bot.delete_message(chat_id=order["chat_id"], message_id=order["message_id"])
     except TelegramError:
-        # couldn't delete it: at least neutralise it so nobody scans a dead QR
+        # couldn't delete it: at least neutralise it so nobody pays a dead QR / link
         try:
-            await bot.edit_message_caption(chat_id=order["chat_id"], message_id=order["message_id"],
-                                           caption=panel("qr closed", f"<i>{sc('this qr is no longer valid')}</i>"),
-                                           parse_mode="HTML")
+            if order.get("kind") == "link":
+                await bot.edit_message_text(chat_id=order["chat_id"], message_id=order["message_id"],
+                                            text=panel("link closed", f"<i>{sc('this payment link is no longer valid')}</i>"),
+                                            parse_mode="HTML")
+            else:
+                await bot.edit_message_caption(chat_id=order["chat_id"], message_id=order["message_id"],
+                                               caption=panel("qr closed", f"<i>{sc('this qr is no longer valid')}</i>"),
+                                               parse_mode="HTML")
         except TelegramError:
             pass
 
@@ -113,19 +118,21 @@ async def handle_sms(bot: Bot, text: str) -> str:
     return "matched"
 
 
-async def handle_razorpay_credit(bot: Bot, *, qr_id: str, payment_id: str, amount_paise: int) -> str:
-    """Money arrived on a Razorpay QR (from the webhook OR the polling job).
+async def handle_razorpay_credit(bot: Bot, *, qr_id: str | None = None, link_id: str | None = None,
+                                 payment_id: str, amount_paise: int) -> str:
+    """Money arrived on a Razorpay QR or Payment Link (from the webhook OR the polling job).
     Returns 'ignored' | 'duplicate' | 'activated'. Safe to call many times for the same payment."""
-    order = await db.get_order_by_qr(qr_id)
+    ref = link_id or qr_id
+    order = await (db.get_order_by_link(link_id) if link_id else db.get_order_by_qr(qr_id))
     if order is None:
-        log.warning("Payment %s for unknown QR %s", payment_id, qr_id)
+        log.warning("Payment %s for unknown QR/link %s", payment_id, ref)
         return "ignored"
     plan = PLANS.get(order["plan"])
     if plan is None or amount_paise != plan.price_inr * 100:
         # never activate if the amount doesn't match the plan price
-        log.error("Amount mismatch for QR %s (got %s)", qr_id, amount_paise)
+        log.error("Amount mismatch for %s (got %s)", ref, amount_paise)
         return "ignored"
-    claimed = await db.claim_order_by_qr(qr_id)   # atomic: webhook and poller can't both win
+    claimed = await (db.claim_order_by_link(link_id) if link_id else db.claim_order_by_qr(qr_id))   # atomic: webhook and poller can't both win
     if claimed is None:
         return "duplicate"
     # `utr` field stores Razorpay's payment id in this mode
