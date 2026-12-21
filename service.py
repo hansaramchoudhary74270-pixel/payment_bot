@@ -67,7 +67,8 @@ async def complete_order(bot: Bot, order: dict, *, credit_id=None, utr: str | No
     markup = None
     if LINK_BOT_USERNAME:
         markup = InlineKeyboardMarkup(
-            [[button("🔗 Open link bot", style="success", url=f"https://t.me/{LINK_BOT_USERNAME}")]])
+            [[button("🔗 Open link bot", style="success",
+                     url=f"https://t.me/{LINK_BOT_USERNAME}?start=payment_success")]])
     text = (
         "<u><b>Plan Update</b></u>\n\n"
         "Your account has been <b>Verified</b> in the following plan:\n"

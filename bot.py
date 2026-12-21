@@ -35,9 +35,14 @@ _buying: set[int] = set()        # users whose QR is being generated right now (
 
 # ====================== plans / status ======================
 def plans_keyboard(discount_percent: int = 0) -> InlineKeyboardMarkup:
-    rows = [[button(f"⚡ {p.name} · ₹{price_after_discount(p.price_inr, discount_percent)}",
-                    callback_data=f"buy:{p.key}")]
-            for p in PLANS.values()]
+    rows = []
+    for plan in PLANS.values():
+        discounted_price = price_after_discount(plan.price_inr, discount_percent)
+        price_label = f"₹{discounted_price}"
+        if discounted_price < plan.price_inr:
+            price_label += f" (was ₹{plan.price_inr})"
+        rows.append([button(f"⚡ {plan.name} · {price_label}",
+                            callback_data=f"buy:{plan.key}")])
     return InlineKeyboardMarkup(rows)
 
 
