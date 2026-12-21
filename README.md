@@ -26,7 +26,9 @@ Countdown, Check Payment Status, Pay Manually, Cancel, auto-detection and the "P
 ## Setup
 1. `python -m venv venv && source venv/bin/activate && pip install -r requirements.txt`
 2. `cp .env.example .env` and fill it in (same `MONGO_URI`/`MONGO_DB` as the link bot)
-3. Edit `PLANS` in `config.py`
+3. Default plans are ₹1 for 1 day, ₹25 for 28 days, and ₹49 for 56 days.
+   Admins can use `/admin` to set a 0–99% discount for plans above ₹1, or reset it to 0%.
+   The discount is stored in MongoDB and affects new orders; existing orders keep their original price.
 4. Run (single worker): `uvicorn main:app --host 0.0.0.0 --port 8000`
 
 ## What the user sees
@@ -46,6 +48,7 @@ Set `SUPPORT_USERNAME` in `.env` for `/paysupport` and the manual-payment button
 ## Safety
 - Amount must equal the plan price or the payment is ignored. One payment can never activate twice.
 - `/grant <telegram_id> <plan_key>` (admins) activates a plan manually.
+- The ₹1 plan is excluded from percentage discounts; discounted prices are rounded to the nearest rupee and never below ₹1.
 
 ## No Razorpay? Set PAYMENT_MODE=upi_sms
 Uses your own UPI ID: the QR is generated locally with a unique amount (e.g. Rs 49.37) and your phone

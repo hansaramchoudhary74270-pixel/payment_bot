@@ -8,7 +8,7 @@ from motor.motor_asyncio import AsyncIOMotorClient
 from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
-from config import MONGO_DB, MONGO_URI, Plan
+from config import MONGO_DB, MONGO_URI, PLANS, Plan
 
 _client = AsyncIOMotorClient(MONGO_URI, tz_aware=True)
 db = _client[MONGO_DB]
@@ -35,6 +35,19 @@ async def init_indexes() -> None:
     await db.upi_payments.create_index("order_id", unique=True)
 
 
+async def get_discount_percent() -> int:
+    setting = await db.settings.find_one({"_id": "discount_percent"})
+    return int(setting["value"]) if setting else 0
+
+
+async def set_discount_percent(discount_percent: int) -> None:
+    await db.settings.update_one(
+        {"_id": "discount_percent"},
+        {"$set": {"value": discount_percent}},
+        upsert=True,
+    )
+
+
 # ---------------- orders ----------------
 async def supersede_pending(telegram_id: int) -> list[dict]:
     """A user has one live order at a time. Returns the old ones (marked expired)."""
@@ -52,11 +65,16 @@ async def create_order(telegram_id: int, plan: Plan, validity_min: int, mode: st
     """razorpay mode: exact plan price, one Razorpay QR per order.
     upi_sms mode: unique amount (price + 1..99 paise) so a bank SMS maps to one order."""
     now = datetime.now(timezone.utc)
+    original_plan = PLANS.get(plan.key)
+    original_price_paise = (original_plan.price_inr if original_plan else plan.price_inr) * 100
     base_doc = {
         "order_id": order_id or secrets.token_hex(4), "telegram_id": telegram_id, "plan": plan.key,
+        "plan_name": plan.name, "plan_days": plan.days,
         "mode": mode, "status": "pending", "created_at": now,
         "expires_at": now + timedelta(minutes=validity_min),
         "chat_id": None, "message_id": None, "last_edit_at": now, "user_name": user_name,
+        "original_price_paise": original_price_paise,
+        "discounted_price_paise": plan.price_inr * 100,
     }
     if mode == "razorpay":
         order = {**base_doc, "amount_paise": plan.price_inr * 100, "rzp_qr_id": rzp_qr_id,

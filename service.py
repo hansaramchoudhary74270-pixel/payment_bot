@@ -1,6 +1,7 @@
 """Business logic: match bank credits to orders, activate plans, notify users."""
 import hashlib
 import logging
+from dataclasses import replace
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
@@ -44,6 +45,11 @@ async def complete_order(bot: Bot, order: dict, *, credit_id=None, utr: str | No
     if plan is None:
         log.error("Order %s has unknown plan %s", order["order_id"], order["plan"])
         return "ignored"
+    plan = replace(
+        plan,
+        name=order.get("plan_name", plan.name),
+        days=order.get("plan_days", plan.days),
+    )
 
     try:
         expires_at = await db.activate(order["order_id"], utr, order["telegram_id"],
@@ -67,6 +73,17 @@ async def complete_order(bot: Bot, order: dict, *, credit_id=None, utr: str | No
         "Your account has been <b>Verified</b> in the following plan:\n"
         f"<blockquote>{esc(plan.name)}</blockquote>\n"
         f"<b>Paid:</b> ₹{fmt_amount(order['amount_paise'])}\n"
+    )
+    original_price_paise = order.get("original_price_paise")
+    discounted_price_paise = order.get("discounted_price_paise")
+    if (isinstance(original_price_paise, int)
+            and isinstance(discounted_price_paise, int)
+            and 0 < discounted_price_paise < original_price_paise):
+        text += (
+            f"<b>Discounted Price:</b> ₹{fmt_amount(discounted_price_paise)} "
+            f"<s>₹{fmt_amount(original_price_paise)}</s>\n"
+        )
+    text += (
         f"<b>Active until:</b> {expires_at.astimezone(IST):%d %b %Y, %I:%M %p} IST\n\n"
         "<i>Go back to the link bot and send your link again.</i>"
     )
@@ -128,8 +145,8 @@ async def handle_razorpay_credit(bot: Bot, *, qr_id: str | None = None, link_id:
         log.warning("Payment %s for unknown QR/link %s", payment_id, ref)
         return "ignored"
     plan = PLANS.get(order["plan"])
-    if plan is None or amount_paise != plan.price_inr * 100:
-        # never activate if the amount doesn't match the plan price
+    if plan is None or amount_paise != order["amount_paise"]:
+        # Compare with the order's saved amount; discounts may change while it is pending.
         log.error("Amount mismatch for %s (got %s)", ref, amount_paise)
         return "ignored"
     claimed = await (db.claim_order_by_link(link_id) if link_id else db.claim_order_by_qr(qr_id))   # atomic: webhook and poller can't both win

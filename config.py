@@ -80,8 +80,15 @@ class Plan:
 PLANS: dict[str, Plan] = {
     p.key: p
     for p in (
-        Plan("basic", "1 Month", 1, 28),
-        Plan("pro", "2 Months", 49, 56),
-        Plan("max", "3 Months", 89, 84),
+        Plan("basic", "1 Day", 1, 1),
+        Plan("pro", "1 Month", 25, 28),
+        Plan("max", "2 Months", 49, 56),
     )
 }
+
+
+def price_after_discount(price_inr: int, discount_percent: int) -> int:
+    """Apply a percentage discount, keeping ₹1 plans unchanged and prices at least ₹1."""
+    if price_inr <= 1 or discount_percent <= 0:
+        return price_inr
+    return max(1, (price_inr * (100 - discount_percent) + 50) // 100)

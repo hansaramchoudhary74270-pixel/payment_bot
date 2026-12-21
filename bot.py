@@ -15,7 +15,8 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, Con
 import db
 from config import (ADMIN_IDS, BOT_TOKEN, ORDER_VALIDITY_MINUTES, PAYEE_NAME, PAYMENT_MODE,
                     LINK_BOT_USERNAME, Plan, PLANS, POLL_INTERVAL_SECONDS,
-                    POLL_QR, BRAND_NAME, RZP_FLOW, SUPPORT_USERNAME, UPI_ID)
+                    POLL_QR, BRAND_NAME, RZP_FLOW, SUPPORT_USERNAME, UPI_ID,
+                    price_after_discount)
 from qrcrop import crop_qr
 from service import IST, complete_order, handle_razorpay_credit, remove_qr_message
 from style import bar, button, esc, panel, row, sc, status_panel
@@ -33,15 +34,20 @@ _buying: set[int] = set()        # users whose QR is being generated right now (
 
 
 # ====================== plans / status ======================
-def plans_keyboard() -> InlineKeyboardMarkup:
-    rows = [[button(f"⚡ {p.name} · ₹{p.price_inr}",
+def plans_keyboard(discount_percent: int = 0) -> InlineKeyboardMarkup:
+    rows = [[button(f"⚡ {p.name} · ₹{price_after_discount(p.price_inr, discount_percent)}",
                     callback_data=f"buy:{p.key}")]
             for p in PLANS.values()]
     return InlineKeyboardMarkup(rows)
 
 
-def plans_text(notice: str = "") -> str:
-    lines = [f"▸ <b>{esc(p.name)}</b> · ₹{p.price_inr}" for p in PLANS.values()]
+def plans_text(notice: str = "", discount_percent: int = 0) -> str:
+    lines = [
+        f"▸ <b>{esc(p.name)}</b> · ₹{price_after_discount(p.price_inr, discount_percent)}"
+        + (f" <s>₹{p.price_inr}</s>"
+           if price_after_discount(p.price_inr, discount_percent) < p.price_inr else "")
+        for p in PLANS.values()
+    ]
     return "\n".join(filter(None, [
         notice, "<b>Choose your plan</b>", "", *lines, "",
         "📌 <i>If you already have a plan, buying again will extend it automatically</i>",
@@ -64,7 +70,10 @@ def _admin_commands() -> list[BotCommand]:
 
 
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_text(plans_text(), parse_mode="HTML", reply_markup=plans_keyboard())
+    discount_percent = await db.get_discount_percent()
+    await update.message.reply_text(
+        plans_text(discount_percent=discount_percent), parse_mode="HTML",
+        reply_markup=plans_keyboard(discount_percent))
     if (update.effective_chat.type == "private"
             and update.effective_user.id in ADMIN_IDS):
         await ctx.bot.set_my_commands(
@@ -122,9 +131,20 @@ def order_caption(order: dict, plan, remaining: float) -> str:
     uid, name = order["telegram_id"], order.get("user_name") or "User"
     amount_label = "Pay exactly" if order["mode"] == "upi_sms" else "Amount"
     is_link = order.get("kind") == "link"
+    original_price_paise = order.get("original_price_paise")
+    discounted_price_paise = order.get("discounted_price_paise")
     lines = [
         f"<b>User:</b> <a href=\"tg://user?id={uid}\">{esc(name)}</a> (<code>{uid}</code>)",
         f"<b>{amount_label}:</b> ₹{fmt_amount(order['amount_paise'])}",
+    ]
+    if (isinstance(original_price_paise, int)
+            and isinstance(discounted_price_paise, int)
+            and 0 < discounted_price_paise < original_price_paise):
+        lines.append(
+            f"<b>Discounted Price:</b> ₹{fmt_amount(discounted_price_paise)} "
+            f"<s>₹{fmt_amount(original_price_paise)}</s>"
+        )
+    lines += [
         f"<b>Duration:</b> {esc(plan.name)}",
         f"<b>Plan Name:</b> {esc(plan.name)}",
         f"<b>Time Left:</b> {_mmss(remaining)}  {bar(remaining, total)}",
@@ -183,11 +203,17 @@ async def _edit_caption(bot, order: dict, caption: str, keyboard=None) -> None:
 # ====================== buying: plan message -> "Generating QR" -> QR (same message) ======================
 async def on_buy(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
-    plan = PLANS.get(query.data.split(":", 1)[1])
+    base_plan = PLANS.get(query.data.split(":", 1)[1])
     uid = query.from_user.id
-    if plan is None:
+    if base_plan is None:
         await query.answer()
         return
+    discount_percent = await db.get_discount_percent()
+    plan = Plan(
+        base_plan.key, base_plan.name,
+        price_after_discount(base_plan.price_inr, discount_percent),
+        base_plan.days,
+    )
     if uid in _buying:                                   # second tap while the first is still running
         await query.answer("Generating your QR, please wait…")
         return
@@ -196,9 +222,12 @@ async def on_buy(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         await query.answer()
         # 1) the plan buttons disappear at once (the edit drops the keyboard): nothing left to tap twice
         try:
+            amount_text = f"₹{plan.price_inr}"
+            if plan.price_inr < base_plan.price_inr:
+                amount_text += f" <s>₹{base_plan.price_inr}</s>"
             await query.edit_message_text(
                 f"⏳ <b>{'Creating payment link' if (PAYMENT_MODE == 'razorpay' and RZP_FLOW == 'link') else 'Generating QR'}…</b>\n\n<b>Plan Name:</b> {esc(plan.name)}\n"
-                f"<b>Amount:</b> ₹{plan.price_inr}\n\n<i>Please wait a moment.</i>", parse_mode="HTML")
+                f"<b>Discounted Amount:</b> {amount_text}\n\n<i>Please wait a moment.</i>", parse_mode="HTML")
         except TelegramError:
             pass
         await _make_and_show_qr(query, ctx, plan)
@@ -249,8 +278,10 @@ async def _make_and_show_qr(query, ctx, plan) -> None:
 
     if order is None:   # give the plan buttons back so the user can retry
         try:
-            await query.edit_message_text(plans_text(notice), parse_mode="HTML",
-                                          reply_markup=plans_keyboard())
+            discount_percent = await db.get_discount_percent()
+            await query.edit_message_text(
+                plans_text(notice, discount_percent), parse_mode="HTML",
+                reply_markup=plans_keyboard(discount_percent))
         except TelegramError:
             pass
         return
@@ -274,9 +305,12 @@ async def _make_and_show_qr(query, ctx, plan) -> None:
             except TelegramError:
                 log.exception("could not send payment link")
                 await _close_remote(order)
+                discount_percent = await db.get_discount_percent()
                 await ctx.bot.send_message(chat_id=chat_id, parse_mode="HTML",
-                                           text=plans_text("⚠️ <b>Couldn't send the payment link.</b> Please try again.\n\n"),
-                                           reply_markup=plans_keyboard())
+                                           text=plans_text(
+                                               "⚠️ <b>Couldn't send the payment link.</b> Please try again.\n\n",
+                                               discount_percent),
+                                           reply_markup=plans_keyboard(discount_percent))
                 return
         await db.set_order_message(order["order_id"], chat_id, message_id)
         return
@@ -296,9 +330,12 @@ async def _make_and_show_qr(query, ctx, plan) -> None:
             message_id = msg.message_id
         except TelegramError:
             log.exception("could not send QR")
+            discount_percent = await db.get_discount_percent()
             await ctx.bot.send_message(chat_id=chat_id, parse_mode="HTML",
-                                       text=plans_text("⚠️ <b>Couldn't send the QR.</b> Please try again.\n\n"),
-                                       reply_markup=plans_keyboard())
+                                       text=plans_text(
+                                           "⚠️ <b>Couldn't send the QR.</b> Please try again.\n\n",
+                                           discount_percent),
+                                       reply_markup=plans_keyboard(discount_percent))
             return
     await db.set_order_message(order["order_id"], chat_id, message_id)
 
@@ -449,6 +486,8 @@ def _payment_admin_markup() -> InlineKeyboardMarkup:
                 callback_data="payadmin:activate")],
         [button("➖ Cancel subscription", style="danger",
                 callback_data="payadmin:revoke")],
+        [button("🏷 Set plan discount", callback_data="payadmin:discount:set")],
+        [button("♻ Reset discount to 0%", callback_data="payadmin:discount:reset")],
     ])
 
 
@@ -479,11 +518,13 @@ def _payment_admin_confirm_revoke_markup() -> InlineKeyboardMarkup:
 async def cmd_admin(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     ctx.user_data.pop("payment_admin_action", None)
     ctx.user_data.pop("payment_admin_user_id", None)
+    discount_percent = await db.get_discount_percent()
     await ctx.bot.set_my_commands(
         _admin_commands(),
         scope=BotCommandScopeChat(chat_id=update.effective_chat.id))
     await update.message.reply_text(
-        panel("payment admin", "Manage user subscriptions."),
+        panel("payment admin", "Manage user subscriptions.",
+              row("🏷", "plans discount", f"{discount_percent}% (₹1 plan excluded)")),
         parse_mode="HTML",
         reply_markup=_payment_admin_markup())
 
@@ -501,8 +542,29 @@ async def on_payment_admin_callback(update: Update,
     if action == "back":
         ctx.user_data.pop("payment_admin_action", None)
         ctx.user_data.pop("payment_admin_user_id", None)
+        discount_percent = await db.get_discount_percent()
         await query.edit_message_text(
-            panel("payment admin", "Manage user subscriptions."),
+            panel("payment admin", "Manage user subscriptions.",
+                  row("🏷", "plans discount", f"{discount_percent}% (₹1 plan excluded)")),
+            parse_mode="HTML",
+            reply_markup=_payment_admin_markup())
+        return
+
+    if action == "discount:set":
+        ctx.user_data["payment_admin_action"] = "discount_percent"
+        await query.edit_message_text(
+            panel("set plans discount",
+                  "Send a whole percentage from 0 to 99.",
+                  "The ₹1 plan is not discounted; the new price applies to future orders."),
+            parse_mode="HTML",
+            reply_markup=_payment_admin_cancel_markup())
+        return
+
+    if action == "discount:reset":
+        await db.set_discount_percent(0)
+        ctx.user_data.pop("payment_admin_action", None)
+        await query.edit_message_text(
+            panel("discount reset", "Plan discount is now 0%.", "The ₹1 plan stays unchanged."),
             parse_mode="HTML",
             reply_markup=_payment_admin_markup())
         return
@@ -604,6 +666,23 @@ async def on_payment_admin_text(update: Update,
         return
 
     text = update.message.text.strip()
+    if action == "discount_percent":
+        if not text.isdigit() or not 0 <= int(text) <= 99:
+            await update.message.reply_text(
+                "❌ Send a whole percentage from 0 to 99.",
+                reply_markup=_payment_admin_cancel_markup())
+            return
+        discount_percent = int(text)
+        await db.set_discount_percent(discount_percent)
+        ctx.user_data.pop("payment_admin_action", None)
+        await update.message.reply_text(
+            panel("discount updated",
+                  row("🏷", "discount", f"{discount_percent}%"),
+                  "Applies to future orders for plans above ₹1; the ₹1 plan is unchanged."),
+            parse_mode="HTML",
+            reply_markup=_payment_admin_markup())
+        return
+
     if action in ("user_id", "revoke_user_id"):
         if not text.isdigit() or int(text) <= 0:
             await update.message.reply_text(
